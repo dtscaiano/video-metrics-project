@@ -1,7 +1,7 @@
 import { Injectable } from '@angular/core';
-import { HttpClient, HttpParams } from '@angular/common/http';
-import { Observable, forkJoin, of } from 'rxjs';
-import { map, switchMap, catchError, timeout } from 'rxjs/operators';
+import { HttpClient } from '@angular/common/http';
+import { Observable } from 'rxjs';
+import { map } from 'rxjs/operators';
 import { environment } from '../../environments/environment';
 
 export interface Channel {
@@ -40,168 +40,85 @@ export interface ChannelMetrics {
   shortest: Video | null;
 }
 
+interface ApiResponse<T> {
+  data: T;
+  fromCache: boolean;
+  quotaUsed: number;
+}
+
 @Injectable({
-  providedIn: 'root'
+  providedIn: 'root',
 })
 export class YoutubeService {
-  private apiKey = environment.youtubeApiKey;
+  private baseUrl = environment.apiUrl;
 
   constructor(private http: HttpClient) {}
 
   getChannelInfo(channelId: string): Observable<Channel> {
-    console.log('Fetching channel info for:', channelId);
-    const params = new HttpParams()
-      .set('part', 'snippet,statistics')
-      .set('id', channelId)
-      .set('key', this.apiKey);
-
-    return this.http.get<any>('https://www.googleapis.com/youtube/v3/channels', { params })
+    console.log('Fetching channel info via API for:', channelId);
+    return this.http
+      .get<ApiResponse<ChannelMetrics>>(`${this.baseUrl}/channels/${channelId}/metrics`)
       .pipe(
-        timeout(10000),
-        map(response => {
+        map((response) => {
           console.log('Channel API response:', response);
-          if (response.items && response.items.length > 0) {
-            const item = response.items[0];
-            return {
-              id: item.id,
-              title: item.snippet.title,
-              description: item.snippet.description,
-              thumbnail: item.snippet.thumbnails.default.url,
-              viewCount: parseInt(item.statistics.viewCount) || 0,
-              subscriberCount: parseInt(item.statistics.subscriberCount) || 0,
-              videoCount: parseInt(item.statistics.videoCount) || 0
-            };
+          if (response.data?.channel) {
+            console.log('Cache hit:', response.fromCache);
+            return response.data.channel;
           }
           throw new Error('Channel not found');
         }),
-        catchError(error => {
-          console.error('Channel API error:', error);
-          throw error;
-        })
       );
   }
 
-  getChannelVideos(channelId: string, maxResults: number = 50): Observable<Video[]> {
-    const params = new HttpParams()
-      .set('part', 'snippet')
-      .set('channelId', channelId)
-      .set('maxResults', maxResults.toString())
-      .set('order', 'date')
-      .set('key', this.apiKey);
-
-    return this.http.get<any>('https://www.googleapis.com/youtube/v3/search', { params })
+  getChannelVideos(channelId: string, _maxResults: number = 50): Observable<Video[]> {
+    console.log('Fetching videos via API for channel:', channelId);
+    return this.http
+      .get<ApiResponse<ChannelMetrics>>(`${this.baseUrl}/channels/${channelId}/metrics`)
       .pipe(
-        timeout(10000),
-        switchMap(response => {
-          if (!response.items || response.items.length === 0) {
-            return of([]);
+        map((response) => {
+          if (response.data?.videos) {
+            return response.data.videos;
           }
-
-          const videoIds = response.items.map((item: any) => item.id.videoId).filter((id: string) => id);
-          if (videoIds.length === 0) {
-            return of([]);
-          }
-
-          return this.getVideoStatistics(videoIds.join(','));
+          return [];
         }),
-        catchError(() => of([]))
-      );
-  }
-
-  private getVideoStatistics(videoIds: string): Observable<Video[]> {
-    const params = new HttpParams()
-      .set('part', 'snippet,contentDetails,statistics')
-      .set('id', videoIds)
-      .set('key', this.apiKey);
-
-    return this.http.get<any>('https://www.googleapis.com/youtube/v3/videos', { params })
-      .pipe(
-        timeout(10000),
-        map(response => {
-          if (!response.items) {
-            return [];
-          }
-
-          return response.items.map((item: any) => ({
-            id: item.id,
-            title: item.snippet.title,
-            description: item.snippet.description,
-            thumbnail: item.snippet.thumbnails.medium.url,
-            publishedAt: item.snippet.publishedAt,
-            viewCount: parseInt(item.statistics.viewCount) || 0,
-            likeCount: parseInt(item.statistics.likeCount) || 0,
-            commentCount: parseInt(item.statistics.commentCount) || 0,
-            duration: item.contentDetails.duration,
-            channelId: item.snippet.channelId,
-            channelTitle: item.snippet.channelTitle
-          }));
-        }),
-        catchError(() => of([]))
       );
   }
 
   getChannelMetrics(channelId: string): Observable<ChannelMetrics> {
-    console.log('Getting metrics for channel:', channelId);
-    return forkJoin({
-      channel: this.getChannelInfo(channelId),
-      videos: this.getChannelVideos(channelId)
-    }).pipe(
-      map(({ channel, videos }) => {
-        console.log('Channel metrics for', channelId, '- videos count:', videos.length);
-        const totalViews = videos.reduce((sum, v) => sum + v.viewCount, 0);
-        const averageViews = videos.length > 0 ? totalViews / videos.length : 0;
-
-        const sortedByViews = [...videos].sort((a, b) => b.viewCount - a.viewCount);
-        const sortedByDate = [...videos].sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime());
-        const sortedByDuration = [...videos].sort((a, b) => this.parseDuration(b.duration) - this.parseDuration(a.duration));
-
-        const metrics = {
-          channel,
-          videos,
-          totalViews,
-          averageViews,
-          mostViewed: sortedByViews[0] || null,
-          leastViewed: sortedByViews[sortedByViews.length - 1] || null,
-          mostRecent: sortedByDate[0] || null,
-          longest: sortedByDuration[0] || null,
-          shortest: sortedByDuration[sortedByDuration.length - 1] || null
-        };
-
-        console.log('Metrics calculated for', channelId, ':', metrics);
-        return metrics;
-      }),
-      catchError(error => {
-        console.error('Error getting metrics for channel', channelId, ':', error);
-        throw error;
-      })
-    );
-  }
-
-  private parseDuration(duration: string): number {
-    const regex = /PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/;
-    const matches = duration.match(regex);
-    if (!matches) return 0;
-
-    const hours = parseInt(matches[1] || '0', 10);
-    const minutes = parseInt(matches[2] || '0', 10);
-    const seconds = parseInt(matches[3] || '0', 10);
-
-    return hours * 3600 + minutes * 60 + seconds;
+    console.log('Getting metrics via API for channel:', channelId);
+    return this.http
+      .get<ApiResponse<ChannelMetrics>>(`${this.baseUrl}/channels/${channelId}/metrics`)
+      .pipe(
+        map((response) => {
+          console.log(
+            'Channel metrics for',
+            channelId,
+            '- videos count:',
+            response.data.videos.length,
+            '| fromCache:',
+            response.fromCache,
+          );
+          return response.data;
+        }),
+      );
   }
 
   combinedMetrics(channelIds: string[]): Observable<ChannelMetrics[]> {
-    console.log('Starting combined metrics for channels:', channelIds);
-    return forkJoin(
-      channelIds.map(id => this.getChannelMetrics(id))
-    ).pipe(
-      map(metrics => {
-        console.log('Combined metrics completed:', metrics);
-        return metrics;
-      }),
-      catchError(error => {
-        console.error('Combined metrics error:', error);
-        throw error;
+    console.log('Starting combined metrics via API for channels:', channelIds);
+    return this.http
+      .post<ApiResponse<ChannelMetrics[]>>(`${this.baseUrl}/metrics/combined`, {
+        channelIds,
       })
-    );
+      .pipe(
+        map((response) => {
+          console.log(
+            'Combined metrics completed:',
+            response.data.length,
+            'channels | fromCache:',
+            response.fromCache,
+          );
+          return response.data;
+        }),
+      );
   }
 }
